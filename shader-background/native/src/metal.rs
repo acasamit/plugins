@@ -1,12 +1,13 @@
 //! Background shaders on Apple silicon Macs, drawn with Metal in a layer of
 //! Sunbird's own under each Discord window's. GPUI draws a window into the
-//! `CAMetalLayer` backing its view and clears it first: to opaque black
-//! while that layer is opaque, to transparent black once it isn't. So this
-//! puts a view hosting another `CAMetalLayer` under GPUI's, draws the shader
-//! there from a thread of its own, and once it shows makes GPUI's layer
-//! transparent: the UI still lands on top, and themes let the shader show
-//! through translucent background tokens. Nothing of GPUI is hooked or
-//! located, and the background moves without GPUI drawing a frame.
+//! `CAMetalLayer` backing its view and clears it first, to opaque black
+//! while its renderer's `opaque` is set (`metal_clear.rs`), else to
+//! transparent black. So this puts a view hosting another `CAMetalLayer`
+//! under GPUI's, draws the shader there from a thread of its own, and once
+//! it shows makes GPUI's layer transparent and unsets that flag before each
+//! of GPUI's draws: the UI still lands on top, and themes let the shader show
+//! through translucent background tokens. The background moves without GPUI
+//! drawing a frame.
 //!
 //! Only titled or opaque windows get one, so transparent popups stay as
 //! they are. While the shader compiles, or after it failed, the layer shows
@@ -32,6 +33,7 @@ use std::{
       NonNull,
    },
    sync::{
+      OnceLock,
       atomic::{
          AtomicBool,
          AtomicU64,
@@ -58,6 +60,7 @@ use crate::{
    },
    clock,
    events,
+   metal_clear::MetalClear,
    picture::Picture,
    shader::{
       Bytecode,
@@ -709,6 +712,119 @@ fn detach_all() {
    drop(attached);
    info!("theme shader: gave the windows back to GPUI");
    crate::redraw();
+}
+
+/// Where GPUI's `MetalRenderer` keeps its layer and `opaque`, once located.
+static FOUND: OnceLock<MetalClear> = OnceLock::new();
+/// Whether a draw callback came off the main thread, told once.
+static OFF_MAIN: AtomicBool = AtomicBool::new(false);
+
+/// Locates GPUI's clear flag, once per process. Without it, the background
+/// only shows under GPUI builds that clear by their layer's opacity.
+pub fn locate() {
+   if FOUND.get().is_some() {
+      return;
+   }
+   match crate::metal_clear::found() {
+      Ok(found) => {
+         info!(
+            "theme shader: GPUI's renderer keeps its layer at +{:#x} and clears opaque by +{:#x}",
+            found.layer, found.opaque
+         );
+         let _ = FOUND.set(found);
+      },
+      Err(err) => warn!("theme shader: {err}"),
+   }
+}
+
+/// Has Sunbird run [`on_draw`] before GPUI's draws, once [`locate`] found
+/// the flag.
+pub fn observe_draws() {
+   if FOUND.get().is_none() {
+      return;
+   }
+   if crate::query("draw-hooked").as_deref() != Some("true") {
+      warn!(
+         "theme shader: Sunbird didn't hook how this Discord build draws its window, so it stays \
+          opaque over the background"
+      );
+   } else if !crate::observe_draw(Some(crate::draw_callback)) {
+      warn!(
+         "theme shader: Sunbird refused the draw callback, so Discord stays opaque over the \
+          background"
+      );
+   }
+}
+
+thread_local! {
+   /// GPUI's renderers [`on_draw`] unset `opaque` in, with the layer each
+   /// drew into then, so a renderer freed and allocated again elsewhere is
+   /// told apart.
+   static UNSET: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Before GPUI draws a window the background shows under, unsets its
+/// renderer's `opaque`, so the frame clears to transparent black, and sets it
+/// back in a window the background left. GPUI sets it again when it changes
+/// the window's look, so this checks every frame. A library unloaded while
+/// unset leaves GPUI's layer opaque again, where a transparent clear shows
+/// the same black.
+pub fn on_draw(renderer: usize, entering: bool) {
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   if !entering || renderer == 0 {
+      return;
+   }
+   // SAFETY: no preconditions.
+   if unsafe { libc::pthread_main_np() } != 1 {
+      if !OFF_MAIN.swap(true, Ordering::Relaxed) {
+         warn!("theme shader: GPUI draws off the main thread, so its windows stay opaque");
+      }
+      return;
+   }
+   // SAFETY: Sunbird passes the renderer GPUI is about to draw with, live
+   // for the call, and `layer` is one of its fields.
+   let layer = unsafe { field::<usize>(renderer, found.layer).read() };
+   let opaque = field::<u8>(renderer, found.opaque);
+   let shows = ATTACHED.with(|attached| {
+      attached.try_borrow().is_ok_and(|attached| {
+         attached
+            .iter()
+            .any(|window| window.see_through && window.gpui_layer.id().addr() == layer)
+      })
+   });
+   UNSET.with(|unset| {
+      let Ok(mut unset) = unset.try_borrow_mut() else {
+         return;
+      };
+      let known = unset.iter().position(|&pair| pair == (renderer, layer));
+      // SAFETY: a `bool` field of the live renderer, on the thread drawing
+      // with it, written 0 or 1.
+      unsafe {
+         match known {
+            None if shows && opaque.read() != 0 => {
+               opaque.write(0);
+               unset.retain(|&(_, drew_into)| drew_into != layer);
+               unset.push((renderer, layer));
+               info!("theme shader: GPUI clears a Discord window to transparent");
+            },
+            Some(_) if shows && opaque.read() != 0 => opaque.write(0),
+            Some(at) if !shows => {
+               unset.swap_remove(at);
+               if opaque.read() == 0 {
+                  opaque.write(1);
+               }
+            },
+            _ => {},
+         }
+      }
+   });
+}
+
+/// The field `offset` bytes into the object at `base`.
+fn field<T>(base: usize, offset: usize) -> *mut T {
+   ptr::with_exposed_provenance_mut(base + offset)
 }
 
 #[expect(

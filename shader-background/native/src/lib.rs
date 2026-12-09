@@ -43,6 +43,8 @@ mod events;
 #[cfg(target_os = "linux")] mod input;
 #[cfg(windows)] mod locate;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))] mod metal;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(test, windows)))]
+mod metal_clear;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod picture;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -139,7 +141,7 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 
 /// The index of Discord's code Sunbird built, as `phoenix_sigs::index::Parts`.
 /// Blocks for seconds the first time any library asks.
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn index_parts() -> Option<&'static phoenix_sigs::index::Parts> {
    let api = api()?;
    // SAFETY: Sunbird's `index` takes the context it gave.
@@ -152,7 +154,7 @@ fn index_parts() -> Option<&'static phoenix_sigs::index::Parts> {
 /// this library: the saved one when there is one, else `locate`'s, saved for
 /// the next start, a miss too, so a build it doesn't match isn't searched
 /// again.
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
    name: &str,
    locate: impl FnOnce() -> Result<T, String>,
@@ -263,7 +265,7 @@ fn redraw() {
 }
 
 /// Registers `callback` around GPUI's draws, or stops it with `None`.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn observe_draw(callback: Option<DrawCallback>) -> bool {
    api().is_some_and(|api| {
       // SAFETY: `callback`, when given, stays mapped with this library.
@@ -329,6 +331,13 @@ fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
 #[cfg(any(windows, target_os = "linux"))]
 unsafe extern "C" fn draw_callback(renderer: usize, entering: i32) {
    guard((), || background::on_draw(renderer, entering != 0));
+}
+
+/// The draw callback Sunbird runs around each GPUI draw, with GPUI's
+/// `MetalRenderer`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" fn draw_callback(renderer: usize, entering: i32) {
+   guard((), || metal::on_draw(renderer, entering != 0));
 }
 
 /// Starts the library: keeps `api`, then reads the active theme and draws
