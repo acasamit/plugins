@@ -83,8 +83,7 @@ static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 /// Whether this library runs: between `start` and `stop`.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Bumped by each `start`, so draw depths counted under an earlier start
-/// don't carry over.
-#[cfg(any(windows, target_os = "linux"))]
+/// don't carry over, and a locator finishing late knows its start ended.
 static STARTS: AtomicU64 = AtomicU64::new(0);
 /// Whether a theme declares a background shader, so draws are armed to
 /// make the window's clear opaque.
@@ -125,7 +124,7 @@ fn gave_up_clear(reason: Option<&str>) {
 
 /// Keeps a locator finishing on another thread from starting a watcher after
 /// unload.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static FOLLOW: Mutex<()> = Mutex::new(());
 
 /// One frame's worth of what the clear hook needs.
@@ -140,7 +139,6 @@ pub struct Job {
 /// and follows the active theme.
 pub fn start() {
    stop();
-   #[cfg(any(windows, target_os = "linux"))]
    STARTS.fetch_add(1, Ordering::AcqRel);
    *UNDRAWABLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
    TURNED_OFF.store(0, Ordering::Release);
@@ -175,10 +173,10 @@ pub fn start() {
       crate::theme::start(home);
    }
    #[cfg(target_os = "macos")]
-   crate::theme::start(home);
+   locate_on_worker(home);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn locate_on_worker(home: PathBuf) {
    let start = STARTS.load(Ordering::Acquire);
    // Locating can index Discord's code first, which takes a while, and the
@@ -193,13 +191,19 @@ fn locate_on_worker(home: PathBuf) {
 
 /// Locates what drawing needs, once per process, then observes draws and
 /// follows the theme, unless start `start` was stopped meanwhile.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn locate_then_follow(home: PathBuf, start: u64) {
+   #[cfg(windows)]
    let located = FOUND.get().is_none().then(crate::locate::found);
+   #[cfg(target_os = "macos")]
+   metal::locate();
    let _follow = FOLLOW.lock().unwrap_or_else(PoisonError::into_inner);
    if !running() || STARTS.load(Ordering::Acquire) != start {
       return;
    }
+   #[cfg(target_os = "macos")]
+   metal::observe_draws();
+   #[cfg(windows)]
    if let Some(located) = located {
       match located {
          Ok(found) => {
@@ -211,6 +215,7 @@ fn locate_then_follow(home: PathBuf, start: u64) {
          },
       }
    }
+   #[cfg(windows)]
    if FOUND.get().is_some() && !crate::observe_draw(Some(crate::draw_callback)) {
       cannot_draw("Sunbird refused the draw callback.");
    }
@@ -219,13 +224,12 @@ fn locate_then_follow(home: PathBuf, start: u64) {
 
 /// Stops the watcher and releases the resources held for its last theme.
 pub fn stop() {
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "macos"))]
    let _follow = FOLLOW.lock().unwrap_or_else(PoisonError::into_inner);
    // SeqCst with `DRAWING`: see the clear detour.
    if !RUNNING.swap(false, Ordering::SeqCst) {
       return;
    }
-   #[cfg(any(windows, target_os = "linux"))]
    crate::observe_draw(None);
    crate::theme::stop();
    set(None, 100, None, [0.0, 0.0, 0.0, 1.0], Backdrop::Clear);
@@ -247,7 +251,6 @@ pub fn stop() {
 }
 
 /// Whether this library runs, for detours Sunbird hasn't taken off yet.
-#[cfg(any(windows, target_os = "linux"))]
 pub fn running() -> bool {
    RUNNING.load(Ordering::SeqCst)
 }
