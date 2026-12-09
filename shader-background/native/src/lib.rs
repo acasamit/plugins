@@ -45,6 +45,8 @@ mod events;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))] mod metal;
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(test, windows)))]
 mod metal_clear;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+mod pacing;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod picture;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

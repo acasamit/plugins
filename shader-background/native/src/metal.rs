@@ -18,6 +18,11 @@
 //! once a frame where the windows are, through the main dispatch queue
 //! GPUI's run loop drains. Metal and `nextDrawable` are used from the render
 //! thread, as they are made for.
+//!
+//! The render thread draws at the display's pace while a Discord window has
+//! focus and 30 times a second while none has, as GPUI's own frames do on
+//! Windows, and draws fewer pixels while the GPU is busy with it
+//! (`pacing.rs`).
 
 use std::{
    cell::RefCell,
@@ -61,6 +66,7 @@ use crate::{
    clock,
    events,
    metal_clear::MetalClear,
+   pacing::Scaler,
    picture::Picture,
    shader::{
       Bytecode,
@@ -76,6 +82,8 @@ use crate::{
 /// The render thread draws at most this often, 120 times a second, in case
 /// `nextDrawable` doesn't hold it to the display's pace.
 const FRAME: Duration = Duration::from_micros(8_333);
+/// How often it draws while no Discord window has focus, 30 times a second.
+const UNFOCUSED_FRAME: Duration = Duration::from_micros(33_333);
 /// How long the render thread rests while no window shows.
 const IDLE: Duration = Duration::from_millis(100);
 /// How long the render thread waits for the main thread.
@@ -439,12 +447,13 @@ struct Sample {
 
 /// Attaches to new windows, forgets closed ones, makes GPUI's layer
 /// transparent where the background `shown` ids name showed, and reads
-/// what the shader sees of each window that shows.
+/// what the shader sees of each window that shows, drawn at `share` of its
+/// pixels each side.
 ///
 /// # Safety
 ///
 /// On the main thread.
-unsafe fn sample(shown: &[u64]) -> Sample {
+unsafe fn sample(shown: &[u64], share: f64) -> Sample {
    let _pool = Pool::new();
    let mut redraw = false;
    // SAFETY: on the main thread, inside a pool; every object is checked for
@@ -455,7 +464,7 @@ unsafe fn sample(shown: &[u64]) -> Sample {
       let mut seen = Vec::with_capacity(attached.len());
       for window in attached.iter_mut() {
          redraw |= sync_see_through(window, shown);
-         seen.extend(look(window));
+         seen.extend(look(window, share));
       }
       (attached.iter().map(|window| window.id).collect(), seen)
    });
@@ -624,12 +633,13 @@ unsafe fn sync_see_through(window: &mut Attached, shown: &[u64]) -> bool {
    true
 }
 
-/// What the shader sees of `window`, or `None` while it doesn't show.
+/// What the shader sees of `window`, drawn at `share` of its pixels each
+/// side, or `None` while it doesn't show.
 ///
 /// # Safety
 ///
 /// On the main thread, inside a pool.
-unsafe fn look(window: &mut Attached) -> Option<Seen> {
+unsafe fn look(window: &mut Attached, share: f64) -> Option<Seen> {
    // SAFETY: forwarded from the caller; the views are live while held, and
    // their window is checked for nil before it is messaged.
    unsafe {
@@ -645,7 +655,10 @@ unsafe fn look(window: &mut Attached) -> Option<Seen> {
       if send_rect(window.view.id(), sel(c"frame")) != frame {
          send_set_rect(window.view.id(), sel(c"setFrame:"), frame);
       }
-      let scale = send_float(ns_window, sel(c"backingScaleFactor"));
+      let backing = send_float(ns_window, sel(c"backingScaleFactor"));
+      // Below a share of 1 the drawable is smaller than the layer, which
+      // stretches it over the window.
+      let scale = backing * share;
       let size = [
          pixels(frame.size.width, scale),
          pixels(frame.size.height, scale),
@@ -657,7 +670,7 @@ unsafe fn look(window: &mut Attached) -> Option<Seen> {
          let transaction = class(c"CATransaction");
          send_unit(transaction, sel(c"begin"));
          send_set_flag(transaction, sel(c"setDisableActions:"), true);
-         send_set_float(window.layer.id(), sel(c"setContentsScale:"), scale);
+         send_set_float(window.layer.id(), sel(c"setContentsScale:"), backing);
          send_set_size(window.layer.id(), sel(c"setDrawableSize:"), Size {
             width:  f64::from(size[0]),
             height: f64::from(size[1]),
@@ -869,6 +882,8 @@ struct Renderer {
    /// Frames in a row each window missed, by its id, with the generation of
    /// the shader they were missed for.
    misses:  HashMap<u64, (u64, u32)>,
+   /// How finely the current shader draws, from the GPU time it takes.
+   scaler:  Scaler,
 }
 
 /// The pipelines and picture of one shader.
@@ -941,8 +956,9 @@ impl Renderer {
             continue;
          }
          let request = std::mem::take(&mut shown);
+         let share = self.scaler.scale();
          // SAFETY: `on_main` runs it on the main thread.
-         let Some(seen) = on_main(MAIN_WAIT, move || unsafe { sample(&request) }) else {
+         let Some(seen) = on_main(MAIN_WAIT, move || unsafe { sample(&request, share) }) else {
             continue;
          };
          if seen.windows.is_empty() {
@@ -959,6 +975,7 @@ impl Renderer {
          self
             .misses
             .retain(|window, _| seen.attached.contains(window));
+         let focused = seen.windows.iter().any(|window| window.focused);
          for window in &seen.windows {
             let err = match self.draw(window, &job) {
                Ok(true) => {
@@ -993,7 +1010,14 @@ impl Renderer {
                self.misses.remove(&window.id);
             }
          }
-         if let Some(rest) = FRAME.checked_sub(started.elapsed()) {
+         if self.scaler.judge(Instant::now()) {
+            info!(
+               "theme shader: drawing {}% of the pixels each side for the GPU",
+               (self.scaler.scale() * 100.0).round()
+            );
+         }
+         let frame = if focused { FRAME } else { UNFOCUSED_FRAME };
+         if let Some(rest) = frame.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
          }
       }
@@ -1004,18 +1028,24 @@ impl Renderer {
    /// Forgets the frames that finished. The others stay watched after an
    /// ordinary error, while the plain background draws, so the GPU giving up
    /// on one later is still seen; once it did, that shader's are forgotten,
-   /// so it is told once.
+   /// so it is told once. Counts the GPU time of the current shader's frames
+   /// that finished.
    fn stopped(&mut self, generation: u64) -> Option<isize> {
       /// `MTLCommandBufferStatusCompleted` and `MTLCommandBufferStatusError`.
       const COMPLETED: usize = 4;
       const ERROR: usize = 5;
       let mut stopped = None::<isize>;
       self.sent.retain(|(sent, cmd)| {
-         // SAFETY: a command buffer this holds, whose status and error any
-         // thread may read; the error is nil or an `NSError`, autoreleased
-         // into the frame's pool.
+         // SAFETY: a command buffer this holds, whose status, error and GPU
+         // times any thread may read; the error is nil or an `NSError`,
+         // autoreleased into the frame's pool.
          unsafe {
             let status = send_count(cmd.id(), sel(c"status"));
+            if status == COMPLETED && *sent == generation {
+               let start = send_float(cmd.id(), sel(c"GPUStartTime"));
+               let end = send_float(cmd.id(), sel(c"GPUEndTime"));
+               self.scaler.add(end - start);
+            }
             if status == ERROR
                && *sent == generation
                && stopped.is_none_or(|code| !GAVE_UP.contains(&code))
@@ -1176,6 +1206,7 @@ impl Renderer {
       {
          self.built = None;
          self.buffers.clear();
+         self.scaler.reset();
          // SAFETY: a live `MTLDevice`, which builds from any thread.
          let built = unsafe { make(device, generation, shader) }?;
          info!("theme shader: built the Metal pipelines");
