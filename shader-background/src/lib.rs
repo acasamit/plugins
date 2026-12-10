@@ -2,8 +2,8 @@
 //!
 //! The drawing runs in a native library (`native/`) inside Discord's process,
 //! which reads the active theme itself. This half loads it and hands it the
-//! gateway events shaders react to, and how finely and how often the
-//! settings page says to draw.
+//! gateway events shaders react to, and how finely the settings page says
+//! to draw, and how often on a Mac.
 
 use std::cell::RefCell;
 
@@ -47,9 +47,21 @@ const fn pinned(url: Option<&'static str>, sha256: Option<&'static str>) -> Opti
    }
 }
 
-/// How many pixels the Metal background draws.
+/// How many pixels the background draws on Windows and Linux.
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum Resolution {
+   #[choice(value = "100", label = "Full")]
+   Full,
+   #[choice(value = "75", label = "Three quarters")]
+   ThreeQuarters,
+   #[choice(value = "50", label = "Half")]
+   Half,
+}
+
+/// How many pixels the Metal background draws, which it can lower on its
+/// own.
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
+enum MacResolution {
    #[choice(value = "auto", label = "Auto, lower while the GPU is busy")]
    Auto,
    #[choice(value = "100", label = "Full")]
@@ -85,15 +97,29 @@ enum BackgroundRate {
    Five,
 }
 
+/// The settings page on Windows and Linux, where the background draws in
+/// GPUI's frames and so at their rate.
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
       key = "resolution",
       title = "Resolution",
       description = "How many pixels the background draws. Fewer is lighter on the GPU",
-      default = Resolution::Auto
+      default = Resolution::Full
    )]
-   resolution:      Resolution,
+   resolution: Resolution,
+}
+
+/// The settings page on a Mac, where the background has frames of its own.
+#[derive(sunbird_sdk::Settings)]
+struct MacOptions {
+   #[setting(
+      key = "resolution",
+      title = "Resolution",
+      description = "How many pixels the background draws. Fewer is lighter on the GPU",
+      default = MacResolution::Auto
+   )]
+   resolution:      MacResolution,
    #[setting(
       key = "rate",
       title = "Frame rate",
@@ -110,7 +136,7 @@ struct Options {
    background_rate: BackgroundRate,
 }
 
-impl Options {
+impl MacOptions {
    /// What `sunbird_shader_pacing` takes: the resolution, then the two
    /// rates.
    fn pacing(&self) -> String {
@@ -191,18 +217,18 @@ impl Plugin for ShaderBackground {
          state.library = Some(library);
          state.subscriptions = subscriptions;
       });
-      // Only the Metal background follows them: on Windows and Linux it
-      // draws in GPUI's own frames.
       if matches!(platform, Platform::Macos) {
+         MacOptions::define();
+      } else {
          Options::define();
-         send_pacing(library, &Options::load());
       }
+      send_pacing(library);
       Ok(())
    }
 
    async fn setting_changed(_key: String, _value: SettingValue) {
       if let Some(library) = STATE.with_borrow(|state| state.library) {
-         send_pacing(library, &Options::load());
+         send_pacing(library);
       }
    }
 
@@ -220,13 +246,14 @@ impl Plugin for ShaderBackground {
    }
 }
 
-/// Tells the library how finely and how often to draw.
-fn send_pacing(library: u32, options: &Options) {
-   if let Err(err) = native::call(
-      library,
-      "sunbird_shader_pacing",
-      options.pacing().as_bytes(),
-   ) {
+/// Tells the library how finely to draw, and how often on a Mac.
+fn send_pacing(library: u32) {
+   let pacing = if matches!(running_on(), Platform::Macos) {
+      MacOptions::load().pacing()
+   } else {
+      Options::load().resolution.as_str().to_owned()
+   };
+   if let Err(err) = native::call(library, "sunbird_shader_pacing", pacing.as_bytes()) {
       write(
          Level::Warn,
          &format!("sending the frame rate and resolution: {err}"),

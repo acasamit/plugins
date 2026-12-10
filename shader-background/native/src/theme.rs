@@ -4,6 +4,10 @@
 //! `<home>/themes` again whenever its size or time changes. Quick CSS goes
 //! over the file, as Sunbird applies it. A theme a plugin applies without
 //! saving it (`phoenix.themes.setCss`) isn't seen.
+//!
+//! On Windows and Linux the resolution the settings page picks shrinks the
+//! theme's `@resolution`. The Metal background shrinks its own drawable
+//! instead.
 
 use std::{
    fs,
@@ -35,6 +39,7 @@ use crate::{
       self,
       Theme,
    },
+   settings,
 };
 
 const POLL: Duration = Duration::from_millis(500);
@@ -58,6 +63,7 @@ static WATCHER: Mutex<Option<(Sender<()>, JoinHandle<()>)>> = Mutex::new(None);
 struct Seen {
    config: Option<Vec<u8>>,
    file:   Option<(u64, SystemTime)>,
+   share:  u8,
 }
 
 /// Starts following the theme in Sunbird's `home`.
@@ -115,9 +121,11 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
       .as_deref()
       .and_then(|path| fs::metadata(path).ok())
       .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+   let share = share();
    let now = Seen {
       config: config_bytes,
-      file:   stamp,
+      file: stamp,
+      share,
    };
    if seen.as_ref() == Some(&now) {
       return;
@@ -139,11 +147,28 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
    };
    background::set(
       theme.shader.as_ref(),
-      theme.resolution.unwrap_or(100),
+      scaled(theme.resolution.unwrap_or(100), share),
       theme.image.as_deref(),
       theme.fallback(),
       theme.backdrop.unwrap_or_default(),
    );
+}
+
+/// The percent of the window's pixels each side the settings page lets the
+/// background draw at, 100 on a Mac, where Metal shrinks its drawable.
+fn share() -> u8 {
+   if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+      100
+   } else {
+      settings::picked().resolution.unwrap_or(100)
+   }
+}
+
+/// A theme's `@resolution`, `theme` percent of the window's size, shrunk to
+/// `share` percent each side, at least 1.
+fn scaled(theme: u8, share: u8) -> u8 {
+   let percent = (u16::from(theme) * u16::from(share)).div_ceil(100);
+   u8::try_from(percent).unwrap_or(u8::MAX).max(1)
 }
 
 /// Whether `file` is a plain `.theme.css` or `.theme.json` name, as Sunbird's
@@ -179,6 +204,14 @@ fn read_theme(dir: &Path, file: &str) -> Result<Theme, String> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn the_settings_shrink_the_themes_resolution() {
+      assert_eq!(scaled(100, 100), 100);
+      assert_eq!(scaled(100, 75), 75);
+      assert_eq!(scaled(50, 50), 25);
+      assert_eq!(scaled(1, 50), 1);
+   }
 
    #[test]
    fn theme_files_stay_plain_names() {

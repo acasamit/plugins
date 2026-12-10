@@ -66,11 +66,9 @@ use crate::{
    clock,
    events,
    metal_clear::MetalClear,
-   pacing::{
-      self,
-      Scaler,
-   },
+   pacing::Scaler,
    picture::Picture,
+   settings,
    shader::{
       Bytecode,
       MSL_BUFFER,
@@ -954,8 +952,10 @@ impl Renderer {
             continue;
          }
          let request = std::mem::take(&mut shown);
-         let settings = pacing::settings();
-         let share = settings.resolution.unwrap_or_else(|| self.scaler.scale());
+         let picked = settings::picked();
+         let share = picked
+            .resolution
+            .map_or_else(|| self.scaler.scale(), |percent| f64::from(percent) / 100.0);
          // SAFETY: `on_main` runs it on the main thread.
          let Some(seen) = on_main(MAIN_WAIT, move || unsafe { sample(&request, share) }) else {
             continue;
@@ -1009,7 +1009,7 @@ impl Renderer {
                self.misses.remove(&window.id);
             }
          }
-         if settings.resolution.is_some() {
+         if picked.resolution.is_some() {
             // Set back to auto, it starts again at full size.
             self.scaler.reset();
          } else if self.scaler.judge(Instant::now()) {
@@ -1019,9 +1019,9 @@ impl Renderer {
             );
          }
          let frame = if focused {
-            settings.focused
+            picked.focused
          } else {
-            settings.unfocused
+            picked.unfocused
          };
          if let Some(rest) = frame.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);

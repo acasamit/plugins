@@ -50,6 +50,8 @@ mod pacing;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod picture;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod settings;
+#[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod shader;
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod theme;
@@ -478,7 +480,7 @@ pub extern "C" fn sunbird_native_unload() {
    });
 }
 
-/// Sets how finely and how often the Metal background draws, from the
+/// Sets how finely the background draws, and how often on a Mac, from the
 /// plugin's settings page: `arg` is the resolution, `auto` or a percent each
 /// side, then the frame rates with and without focus, 0 for the display's
 /// pace. Nothing is answered.
@@ -498,15 +500,15 @@ pub unsafe extern "C" fn sunbird_shader_pacing(
    }
    // SAFETY: Sunbird passes `len` readable bytes that outlive the call.
    let bytes = unsafe { std::slice::from_raw_parts(arg, len) };
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
    guard((), || {
       if let Ok(text) = std::str::from_utf8(bytes)
-         && pacing::set(text)
+         && settings::set(text)
       {
-         info!("theme shader: pacing set to {}", text.trim());
+         info!("theme shader: settings set to {}", text.trim());
       }
    });
-   #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+   #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
    let _ = bytes;
 }
 
