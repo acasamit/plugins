@@ -478,6 +478,38 @@ pub extern "C" fn sunbird_native_unload() {
    });
 }
 
+/// Sets how finely and how often the Metal background draws, from the
+/// plugin's settings page: `arg` is the resolution, `auto` or a percent each
+/// side, then the frame rates with and without focus, 0 for the display's
+/// pace. Nothing is answered.
+///
+/// # Safety
+///
+/// `arg` is null or points to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sunbird_shader_pacing(
+   arg: *const u8,
+   len: usize,
+   _reply: Reply,
+   _slot: *mut c_void,
+) {
+   if arg.is_null() {
+      return;
+   }
+   // SAFETY: Sunbird passes `len` readable bytes that outlive the call.
+   let bytes = unsafe { std::slice::from_raw_parts(arg, len) };
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   guard((), || {
+      if let Ok(text) = std::str::from_utf8(bytes)
+         && pacing::set(text)
+      {
+         info!("theme shader: pacing set to {}", text.trim());
+      }
+   });
+   #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+   let _ = bytes;
+}
+
 /// Hands a gateway event to the shader's inputs: `arg` is the event's name, a
 /// newline, then its JSON. Nothing is answered.
 ///

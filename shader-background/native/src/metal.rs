@@ -20,8 +20,8 @@
 //! thread, as they are made for.
 //!
 //! The render thread draws at the display's pace while a Discord window has
-//! focus and 30 times a second while none has, as GPUI's own frames do on
-//! Windows, and draws fewer pixels while the GPU is busy with it
+//! focus and 15 times a second while none has, and draws fewer pixels while
+//! the GPU is busy with it, unless the plugin's settings page says otherwise
 //! (`pacing.rs`).
 
 use std::{
@@ -66,7 +66,10 @@ use crate::{
    clock,
    events,
    metal_clear::MetalClear,
-   pacing::Scaler,
+   pacing::{
+      self,
+      Scaler,
+   },
    picture::Picture,
    shader::{
       Bytecode,
@@ -79,11 +82,6 @@ use crate::{
    },
 };
 
-/// The render thread draws at most this often, 120 times a second, in case
-/// `nextDrawable` doesn't hold it to the display's pace.
-const FRAME: Duration = Duration::from_micros(8_333);
-/// How often it draws while no Discord window has focus, 30 times a second.
-const UNFOCUSED_FRAME: Duration = Duration::from_micros(33_333);
 /// How long the render thread rests while no window shows.
 const IDLE: Duration = Duration::from_millis(100);
 /// How long the render thread waits for the main thread.
@@ -956,7 +954,8 @@ impl Renderer {
             continue;
          }
          let request = std::mem::take(&mut shown);
-         let share = self.scaler.scale();
+         let settings = pacing::settings();
+         let share = settings.resolution.unwrap_or_else(|| self.scaler.scale());
          // SAFETY: `on_main` runs it on the main thread.
          let Some(seen) = on_main(MAIN_WAIT, move || unsafe { sample(&request, share) }) else {
             continue;
@@ -1010,13 +1009,20 @@ impl Renderer {
                self.misses.remove(&window.id);
             }
          }
-         if self.scaler.judge(Instant::now()) {
+         if settings.resolution.is_some() {
+            // Set back to auto, it starts again at full size.
+            self.scaler.reset();
+         } else if self.scaler.judge(Instant::now()) {
             info!(
                "theme shader: drawing {}% of the pixels each side for the GPU",
                (self.scaler.scale() * 100.0).round()
             );
          }
-         let frame = if focused { FRAME } else { UNFOCUSED_FRAME };
+         let frame = if focused {
+            settings.focused
+         } else {
+            settings.unfocused
+         };
          if let Some(rest) = frame.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
          }
