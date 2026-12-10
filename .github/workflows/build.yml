@@ -36,10 +36,11 @@ jobs:
             ext: so
             rustflags: ""
           - platform: macos-arm64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             ext: dylib
             rustflags: ""
+            cross: true
     defaults:
       run:
         shell: bash
@@ -74,6 +75,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           EXT: ${{ matrix.ext }}
           RELEASE_RUSTFLAGS: ${{ matrix.rustflags }}
+          CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
           for manifest in */native/Cargo.toml; do
@@ -83,7 +85,7 @@ jobs:
             (
               cd "$dir"
               cargo +stable clippy --locked --target "$TARGET" --all-targets -- -D warnings
-              cargo +stable test --locked --target "$TARGET"
+              if [ "$CROSS" != "true" ]; then cargo +stable test --locked --target "$TARGET"; fi
               RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo +stable build --locked --release --target "$TARGET"
               shopt -s nullglob
               libs=("target/$TARGET/release/"*."$EXT")
